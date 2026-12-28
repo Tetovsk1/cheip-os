@@ -1428,8 +1428,33 @@ pub fn fastest_policy_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/sys/devices/system/cpu/cpu0/cpufreq"))
 }
 
+/// TAS2552 loudspeaker amplifier (Nokia Lumia 930/1520): "Loudspeaker Volume"
+/// raw 0..22 = -7..+15 dB (Windows ceiling), with a separate "Loudspeaker Mute" control giving
+/// real silence at 0. `None` on cards without this amplifier.
+fn loudspeaker_amp() -> Option<u32> {
+    let out = Command::new("amixer").args(["cget", "name=Loudspeaker Volume"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_cget_int(&String::from_utf8_lossy(&out.stdout)).map(|v| v.clamp(0, 22) as u32)
+}
+
+fn loudspeaker_muted() -> Option<bool> {
+    let out = Command::new("amixer").args(["cget", "name=Loudspeaker Mute"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_cget_switch(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// Volume ALSA 0..1 (la shell gira fuori dalla sessione utente, niente PipeWire)
 pub fn volume() -> Option<f32> {
+    if let Some(raw) = loudspeaker_amp() {
+        if loudspeaker_muted().unwrap_or(false) {
+            return Some(0.0);
+        }
+        return Some(raw as f32 / 22.0);
+    }
     let names = mixer_controls()?;
     let ctl = pick_control(&names)?;
     if ctl.starts_with("RX4 Digital") || ctl.starts_with("RX3 Digital") {
@@ -1486,6 +1511,28 @@ pub fn parse_volume(s: &str) -> Option<f32> {
     s[start + 1..end].parse::<f32>().ok().map(|v| v / 100.0)
 }
 
+/// `amixer cget` value line (": values=22")
+pub fn parse_cget_int(s: &str) -> Option<i64> {
+    s.lines()
+        .find_map(|l| l.trim_start().strip_prefix(": values="))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+}
+
+/// `amixer cget` boolean value line (": values=on" / "off")
+pub fn parse_cget_switch(s: &str) -> Option<bool> {
+    let v = s
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix(": values="))?
+        .split_whitespace()
+        .next()?;
+    match v {
+        "on" | "1" => Some(true),
+        "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// "[-20.00dB]" in amixer output
 pub fn parse_db(s: &str) -> Option<f32> {
     let end = s.find("dB]")?;
@@ -1511,6 +1558,15 @@ const HP_TOP_DB: i32 = -4;
 const SPK_TOP_DB: i32 = -12;
 
 pub fn set_volume(v: f32) {
+    let v = v.clamp(0.0, 1.0);
+    if loudspeaker_amp().is_some() {
+        // The Lumia 930 loudspeaker is the TAS2552 on SEC_MI2S_RX, not the
+        // WCD9320 RX3 path: drive its own gain and mute.
+        let raw = (v * 22.0).round().clamp(0.0, 22.0) as u32;
+        let muted = if v <= 0.001 { "1" } else { "0" };
+        run("amixer", &["-q", "cset", "name=Loudspeaker Volume", &raw.to_string()]);
+        run("amixer", &["-q", "cset", "name=Loudspeaker Mute", muted]);
+    }
     let Some(names) = mixer_controls() else { return };
     let Some(ctl) = pick_control(&names) else { return };
     if ctl.starts_with("RX4 Digital") || ctl.starts_with("RX3 Digital") {
@@ -1776,6 +1832,15 @@ mod tests {
     fn volume_parse() {
         let s = "Simple mixer control 'Master',0\n  Mono: Playback 42 [65%] [on]";
         assert_eq!(parse_volume(s), Some(0.65));
+    }
+
+    #[test]
+    fn cget_parse() {
+        assert_eq!(parse_cget_int("numid=14,iface=MIXER,name='Loudspeaker Volume'\n  ; type=INTEGER\n  : values=22\n"), Some(22));
+        assert_eq!(parse_cget_switch("  : values=on\n"), Some(true));
+        assert_eq!(parse_cget_switch("  : values=off\n"), Some(false));
+        assert_eq!(parse_cget_switch("  : values=1\n"), Some(true));
+        assert_eq!(parse_cget_int("no value"), None);
     }
 
     #[test]
