@@ -1429,14 +1429,15 @@ pub fn fastest_policy_dir() -> PathBuf {
 }
 
 /// TAS2552 loudspeaker amplifier (Nokia Lumia 930/1520): "Loudspeaker Volume"
-/// raw 0..22 = -7..+15 dB (Windows ceiling), with a separate "Loudspeaker Mute" control giving
-/// real silence at 0. `None` on cards without this amplifier.
+/// raw 0..31 = -7..+24 dB (full TAS2552 PGA range), with a separate
+/// "Loudspeaker Mute" control giving real silence at 0. `None` on cards
+/// without this amplifier.
 fn loudspeaker_amp() -> Option<u32> {
     let out = Command::new("amixer").args(["cget", "name=Loudspeaker Volume"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
-    parse_cget_int(&String::from_utf8_lossy(&out.stdout)).map(|v| v.clamp(0, 22) as u32)
+    parse_cget_int(&String::from_utf8_lossy(&out.stdout)).map(|v| v.clamp(0, 31) as u32)
 }
 
 fn loudspeaker_muted() -> Option<bool> {
@@ -1453,7 +1454,7 @@ pub fn volume() -> Option<f32> {
         if loudspeaker_muted().unwrap_or(false) {
             return Some(0.0);
         }
-        return Some(raw as f32 / 22.0);
+        return Some(raw as f32 / 31.0);
     }
     let names = mixer_controls()?;
     let ctl = pick_control(&names)?;
@@ -1561,8 +1562,10 @@ pub fn set_volume(v: f32) {
     let v = v.clamp(0.0, 1.0);
     if loudspeaker_amp().is_some() {
         // The Lumia 930 loudspeaker is the TAS2552 on SEC_MI2S_RX, not the
-        // WCD9320 RX3 path: drive its own gain and mute.
-        let raw = (v * 22.0).round().clamp(0.0, 22.0) as u32;
+        // WCD9320 RX3 path: drive its own gain and mute.  raw 0..31 is the
+        // full TAS2552 range (-7..+24 dB); Windows' power-on 0x16 (+15 dB)
+        // left normal music/recordings too quiet.
+        let raw = (v * 31.0).round().clamp(0.0, 31.0) as u32;
         let muted = if v <= 0.001 { "1" } else { "0" };
         run("amixer", &["-q", "cset", "name=Loudspeaker Volume", &raw.to_string()]);
         run("amixer", &["-q", "cset", "name=Loudspeaker Mute", muted]);
