@@ -1448,9 +1448,29 @@ fn loudspeaker_muted() -> Option<bool> {
     parse_cget_switch(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// True when the sound card exposes the softvol "Master" (the Lumia
+/// loudspeaker slider, with the TAS2552 PGA kept fixed at +15 dB)
+fn has_master_control(names: &[String]) -> bool {
+    names.iter().any(|n| n == "Master")
+}
+
+/// Fallback TAS2552 PGA gain 0..22 (+15 dB top) when there is no "Master"
+fn tas_fallback_raw(v: f32) -> u32 {
+    (v.clamp(0.0, 1.0) * 22.0).round().clamp(0.0, 22.0) as u32
+}
+
 /// Volume ALSA 0..1 (la shell gira fuori dalla sessione utente, niente PipeWire)
 pub fn volume() -> Option<f32> {
     if let Some(raw) = loudspeaker_amp() {
+        if mixer_controls().is_some_and(|names| has_master_control(&names)) {
+            if let Ok(out) = Command::new("amixer").args(["-M", "get", "Master"]).output() {
+                if out.status.success() {
+                    if let Some(v) = parse_volume(&String::from_utf8_lossy(&out.stdout)) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
         if loudspeaker_muted().unwrap_or(false) {
             return Some(0.0);
         }
@@ -1560,17 +1580,31 @@ const SPK_TOP_DB: i32 = -12;
 
 pub fn set_volume(v: f32) {
     let v = v.clamp(0.0, 1.0);
-    if loudspeaker_amp().is_some() {
-        // The Lumia 930 loudspeaker is the TAS2552 on SEC_MI2S_RX, not the
-        // WCD9320 RX3 path: drive its own gain and mute.  raw 0..31 is the
-        // full TAS2552 range (-7..+24 dB); Windows' power-on 0x16 (+15 dB)
-        // left normal music/recordings too quiet.
-        let raw = (v * 31.0).round().clamp(0.0, 31.0) as u32;
-        let muted = if v <= 0.001 { "1" } else { "0" };
-        run("amixer", &["-q", "cset", "name=Loudspeaker Volume", &raw.to_string()]);
-        run("amixer", &["-q", "cset", "name=Loudspeaker Mute", muted]);
+    let amp = loudspeaker_amp();
+    let names = mixer_controls();
+    let has_master = names.as_ref().is_some_and(|n| has_master_control(n));
+    if let Some(amp) = amp {
+        if has_master {
+            // The Lumia 930 loudspeaker is the TAS2552 on SEC_MI2S_RX: keep
+            // its PGA fixed at Windows' +15 dB (raw 22), unmuted. The slider
+            // drives the "Master" softvol instead, so the amp adds no delay
+            // or AGC and cannot distort. Only write when it differs.
+            if amp != 22 {
+                run("amixer", &["-q", "cset", "name=Loudspeaker Volume", "22"]);
+            }
+            if loudspeaker_muted() == Some(true) {
+                run("amixer", &["-q", "cset", "name=Loudspeaker Mute", "0"]);
+            }
+        } else {
+            // No "Master" softvol (older device package): safe fallback on
+            // the TAS2552 PGA, capped at +15 dB (raw 22) instead of 31
+            let raw = tas_fallback_raw(v);
+            let muted = if v <= 0.001 { "1" } else { "0" };
+            run("amixer", &["-q", "cset", "name=Loudspeaker Volume", &raw.to_string()]);
+            run("amixer", &["-q", "cset", "name=Loudspeaker Mute", muted]);
+        }
     }
-    let Some(names) = mixer_controls() else { return };
+    let Some(names) = names else { return };
     let Some(ctl) = pick_control(&names) else { return };
     if ctl.starts_with("RX4 Digital") || ctl.starts_with("RX3 Digital") {
         // Speaker (RX4 on the WCD9306, RX3 on the WCD9302) and headphones or
@@ -1835,6 +1869,16 @@ mod tests {
     fn volume_parse() {
         let s = "Simple mixer control 'Master',0\n  Mono: Playback 42 [65%] [on]";
         assert_eq!(parse_volume(s), Some(0.65));
+    }
+
+    #[test]
+    fn tas_volume_helpers() {
+        assert!(has_master_control(&["Mic".into(), "Master".into()]));
+        assert!(!has_master_control(&["Master Playback".into(), "PCM".into()]));
+        assert_eq!(tas_fallback_raw(0.0), 0);
+        assert_eq!(tas_fallback_raw(0.5), 11);
+        assert_eq!(tas_fallback_raw(1.0), 22);
+        assert_eq!(tas_fallback_raw(2.0), 22);
     }
 
     #[test]
